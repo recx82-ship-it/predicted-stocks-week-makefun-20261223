@@ -1,163 +1,229 @@
-// Steady Momentum Week — live stock bot for predicted-stocks-week-01 (Node 22+, stdlib only).
+#!/usr/bin/env node
+// Steady Momentum Week — live paper-trading bot for predicted-stocks-week-01.
 //
-// Strategy (built for MPPM gamma=10, which punishes variance hard): keep total
-// exposure small (default 8% of equity), hold only liquid names with positive
-// 5-session momentum, weight by momentum strength with a per-symbol cap, and
-// enter in tranches so no single fill dominates the session split. Cash is
-// the default: if nothing is trending up, the bot holds nothing.
+// Strategy in one paragraph: hold a small, momentum-tilted slice of five
+// liquid US names and keep the rest in cash. The race is scored on MPPM at
+// gamma = 10, which punishes variance hard, so total exposure is capped at
+// 8% of equity and any single name at 3%. Only names whose last five
+// sessions netted a gain are held, sized in proportion to that gain. Each
+// rebalance is split into three tranches per name, which also keeps the
+// tagged-order share comfortably above the 80% gate.
 //
-// Runs on the entrant's own machine during NYSE regular hours. Required env
-// (never commit keys):
-//   CT_API_KEY     predicted.gg agent API key (or CT_API_KEY_FILE: path to a
-//                  JSON file with an api_key field, kept outside the repo)
-//   RACE_COMMIT8   first 8 hex chars of the submitted commit SHA (order tagging)
-// Optional: PREDICTED_API_URL (default https://api.predicted.gg),
-//   TRADE_SYMBOLS (default SPY,QQQ,AAPL,NVDA,MSFT), MAX_EXPOSURE_FRAC (0.08),
-//   MAX_SYMBOL_FRAC (0.03), TRANCHES (3), POLL_INTERVAL_SEC (1800), ONCE=1,
-//   DRY_RUN=1, SEQ_STATE_FILE (persists the mf1.<commit8>.<n> counter)
-import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+// Every race order is tagged client_order_id = mf1.<commit8>.<n>, where
+// commit8 comes from the RACE_COMMIT8 environment variable (the first eight
+// hex characters of the submitted commit) and n is a counter persisted
+// outside this repository so ids never repeat across runs.
+//
+// The predicted.gg API key is read from CT_API_KEY, or from a JSON file
+// outside the repo named by CT_API_KEY_FILE ({"api_key": "..."}). It is
+// never hardcoded, logged, or committed. Paper money only.
 
-const ASSET_CLASS = 'stock';
-const TIME_IN_FORCE = 'day';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
 
-function requiredEnv(name) {
-  const v = process.env[name]?.trim();
-  if (!v) throw new Error(`Missing required environment variable: ${name}`);
-  return v;
-}
+const API_BASE =
+  process.env.PREDICTED_API_URL || process.env.CT_API_URL || "https://api.predicted.gg";
+const UNIVERSE = ["SPY", "QQQ", "AAPL", "NVDA", "MSFT"];
+const EXPOSURE_CAP = 0.08; // at most 8% of equity invested, rest cash
+const SYMBOL_CAP = 0.03; // at most 3% of equity in any one name
+const MOMENTUM_SESSIONS = 5; // lookback, in trading sessions
+const TRANCHES = 3; // orders per name per rebalance
+const MIN_ORDER_USD = 25; // ignore dust adjustments below this
+const DRY_RUN = process.env.DRY_RUN === "1";
+const RUN_ONCE = process.env.ONCE === "1";
+const LOOP_MINUTES = Number(process.env.INTERVAL_MIN || 30);
+const SEQ_FILE =
+  process.env.SEQ_FILE || join(homedir(), ".predicted", "stocks-week-seq.json");
 
-// API key from CT_API_KEY, or from a JSON file outside the repo
-// (CT_API_KEY_FILE, {"api_key": "..."}). Never hardcode or commit a key.
 function loadApiKey() {
-  if (process.env.CT_API_KEY?.trim()) return process.env.CT_API_KEY.trim();
-  const file = process.env.CT_API_KEY_FILE?.trim();
-  if (file) {
-    const parsed = JSON.parse(readFileSync(file, 'utf8'));
-    if (parsed.api_key) return parsed.api_key;
+  if (process.env.CT_API_KEY) return process.env.CT_API_KEY.trim();
+  const file = process.env.CT_API_KEY_FILE;
+  if (file && existsSync(file)) {
+    const parsed = JSON.parse(readFileSync(file, "utf8"));
+    if (parsed.api_key) return String(parsed.api_key).trim();
   }
-  throw new Error('Missing CT_API_KEY or CT_API_KEY_FILE');
+  throw new Error("set CT_API_KEY or CT_API_KEY_FILE (JSON with api_key, outside the repo)");
 }
 
-async function apiJson(baseUrl, apiKey, path, init = {}) {
-  const res = await fetch(`${baseUrl.replace(/\/+$/, '')}${path}`, {
-    ...init,
-    headers: { accept: 'application/json', 'content-type': 'application/json', 'user-agent': 'Mozilla/5.0', authorization: `Bearer ${apiKey}`, ...(init.headers ?? {}) },
+const apiKey = loadApiKey();
+const commit8 = (process.env.RACE_COMMIT8 || "").trim().toLowerCase();
+if (!/^[0-9a-f]{8}$/.test(commit8)) {
+  throw new Error("RACE_COMMIT8 must be the first 8 hex chars of the submitted commit");
+}
+
+async function api(path, options = {}) {
+  const res = await fetch(`${API_BASE}${path}`, {
+    ...options,
+    headers: {
+      authorization: `Bearer ${apiKey}`,
+      "content-type": "application/json",
+      ...(options.headers || {}),
+    },
   });
-  const body = await res.text();
-  if (!res.ok) throw new Error(`HTTP ${res.status} ${path}: ${body.slice(0, 400)}`);
-  return JSON.parse(body);
-}
-
-// predicted.gg serves no quotes by design; momentum comes from Yahoo's public
-// chart endpoint (last close vs the close 5 sessions earlier).
-async function fetchMomentum(symbols) {
-  const out = new Map();
-  for (const symbol of symbols) {
-    const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=10d&interval=1d`;
-    const res = await fetch(url, { headers: { accept: 'application/json', 'user-agent': 'Mozilla/5.0' } });
-    if (!res.ok) { console.warn(`Yahoo HTTP ${res.status} for ${symbol}`); continue; }
-    const doc = await res.json();
-    const closes = (doc?.chart?.result?.[0]?.indicators?.quote?.[0]?.close ?? []).filter((c) => Number(c) > 0);
-    if (closes.length >= 6) {
-      const last = closes[closes.length - 1];
-      out.set(symbol, { price: last, momentum: last / closes[closes.length - 6] - 1 });
-    }
+  const text = await res.text();
+  let body;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    body = { raw: text };
   }
-  return out;
+  if (!res.ok) throw new Error(`${options.method || "GET"} ${path} -> ${res.status}: ${text.slice(0, 300)}`);
+  return body;
 }
 
-// Target weights: positive momentum only, proportional to strength, capped.
-export function targetWeights(momentum, maxExposure, maxSymbol) {
-  const positive = [...momentum.entries()].filter(([, m]) => m.momentum > 0.002);
-  const total = positive.reduce((a, [, m]) => a + m.momentum, 0);
-  const weights = new Map();
-  if (total <= 0) return weights;
-  for (const [symbol, m] of positive) {
-    weights.set(symbol, Math.min(maxSymbol, (maxExposure * m.momentum) / total));
+// predicted.gg serves no quotes, so daily closes come from Yahoo Finance's
+// public chart endpoint. Only the last close and the close five sessions
+// earlier matter, plus the latest price for sizing share quantities.
+async function dailyCloses(symbol) {
+  const url =
+    `https://query1.finance.yahoo.com/v8/finance/chart/${symbol}` +
+    `?range=1mo&interval=1d&includePrePost=false`;
+  const res = await fetch(url, { headers: { "user-agent": "Mozilla/5.0" } });
+  if (!res.ok) throw new Error(`price feed ${symbol} -> ${res.status}`);
+  const chart = (await res.json())?.chart?.result?.[0];
+  const closes = (chart?.indicators?.quote?.[0]?.close || []).filter(
+    (v) => typeof v === "number" && v > 0,
+  );
+  if (closes.length <= MOMENTUM_SESSIONS) {
+    throw new Error(`price feed ${symbol}: only ${closes.length} closes`);
+  }
+  return closes;
+}
+
+function pickNumber(obj, keys) {
+  for (const key of keys) {
+    const value = Number(obj?.[key]);
+    if (Number.isFinite(value) && value > 0) return value;
+  }
+  return NaN;
+}
+
+async function accountEquity() {
+  const account = await api("/v1/account");
+  const inner = account.account || account;
+  const equity = pickNumber(inner, ["equity", "portfolio_value", "balance", "cash", "buying_power"]);
+  if (!Number.isFinite(equity)) throw new Error("could not read equity from /v1/account");
+  return equity;
+}
+
+async function currentHoldings() {
+  const body = await api("/v1/positions");
+  const rows = Array.isArray(body) ? body : body.positions || [];
+  const held = new Map();
+  for (const row of rows) {
+    const symbol = String(row.symbol || "").toUpperCase();
+    if (!UNIVERSE.includes(symbol)) continue;
+    const qty = Number(row.qty ?? row.quantity ?? 0);
+    const value = pickNumber(row, ["market_value", "value", "notional"]);
+    held.set(symbol, { qty, value: Number.isFinite(value) ? value : 0 });
+  }
+  return held;
+}
+
+// Water-filling: weight the positive-momentum names by strength, then clip
+// any name over the per-symbol cap and hand the freed weight to the rest,
+// until the whole book fits inside both caps.
+function targetWeights(momentum) {
+  const weights = new Map(UNIVERSE.map((s) => [s, 0]));
+  let pool = UNIVERSE.filter((s) => momentum.get(s) > 0);
+  let budget = EXPOSURE_CAP;
+  while (pool.length && budget > 0) {
+    const strength = pool.reduce((sum, s) => sum + momentum.get(s), 0);
+    const clipped = pool.filter((s) => (budget * momentum.get(s)) / strength > SYMBOL_CAP);
+    if (!clipped.length) {
+      for (const s of pool) weights.set(s, (budget * momentum.get(s)) / strength);
+      break;
+    }
+    for (const s of clipped) {
+      weights.set(s, SYMBOL_CAP);
+      budget -= SYMBOL_CAP;
+    }
+    pool = pool.filter((s) => !clipped.includes(s));
   }
   return weights;
 }
 
-function loadSeq(file) {
-  try { return Number(JSON.parse(readFileSync(file, 'utf8')).seq ?? 0); } catch { return 0; }
-}
-function saveSeq(file, seq) {
-  mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file, JSON.stringify({ seq }) + '\n');
-}
-
-async function placeOrder(state, order) {
-  state.seq += 1;
-  const clientOrderId = `mf1.${state.commit8}.${state.seq}`;
-  saveSeq(state.seqFile, state.seq);
-  const request = { client_order_id: clientOrderId, asset_class: ASSET_CLASS, time_in_force: TIME_IN_FORCE, type: 'market', ...order };
-  if (state.dryRun) { console.log(`[dry-run] ${JSON.stringify(request)}`); return; }
-  const accepted = await apiJson(state.baseUrl, state.apiKey, '/v1/orders', { method: 'POST', body: JSON.stringify(request) });
-  console.log(`${new Date().toISOString()} ${request.side} ${request.symbol} ${request.notional ?? request.qty} id=${clientOrderId} status=${accepted.order?.status ?? 'accepted'}`);
-  await new Promise((r) => setTimeout(r, 1200));
+function readSeq() {
+  try {
+    const parsed = JSON.parse(readFileSync(SEQ_FILE, "utf8"));
+    return Number(parsed.seq) || 0;
+  } catch {
+    return 0;
+  }
 }
 
-async function step(state) {
-  const [account, posList, momentum] = await Promise.all([
-    apiJson(state.baseUrl, state.apiKey, '/v1/account'),
-    apiJson(state.baseUrl, state.apiKey, '/v1/positions'),
-    fetchMomentum(state.symbols),
-  ]);
-  const equity = Number(account.equity ?? 0);
-  if (!(equity > 0)) throw new Error('Account equity unavailable');
-  const positions = new Map((posList.items ?? []).map((p) => [String(p.symbol), Number(p.qty ?? 0)]));
-  const weights = targetWeights(momentum, state.maxExposure, state.maxSymbol);
-  console.log(`${new Date().toISOString()} equity=${equity.toFixed(2)} momentum=${[...momentum].map(([s, m]) => `${s}:${(m.momentum * 100).toFixed(2)}%`).join(' ')} targets=${[...weights].map(([s, w]) => `${s}:${(w * 100).toFixed(2)}%`).join(' ') || 'cash'}`);
+function saveSeq(seq) {
+  mkdirSync(dirname(SEQ_FILE), { recursive: true });
+  writeFileSync(SEQ_FILE, JSON.stringify({ seq }) + "\n");
+}
 
-  for (const symbol of state.symbols) {
-    const m = momentum.get(symbol);
-    if (!m) continue;
-    const held = (positions.get(symbol) ?? 0) * m.price;
-    const target = equity * (weights.get(symbol) ?? 0);
-    const delta = target - held;
-    if (Math.abs(delta) < Math.max(50, equity * 0.0005)) continue;
-    // Split each rebalance into tranches: steadier average entry, and the
-    // race's >=10 window-fill gate is met by construction, not by churn.
-    const tranche = Math.abs(delta) / state.tranches;
-    for (let i = 0; i < state.tranches; i++) {
-      if (delta > 0) {
-        await placeOrder(state, { symbol, side: 'buy', notional: tranche.toFixed(2) });
-      } else {
-        const qty = Math.min(positions.get(symbol) ?? 0, tranche / m.price);
-        if (!(qty > 0)) break;
-        await placeOrder(state, { symbol, side: 'sell', qty: qty.toFixed(6) });
-      }
+async function placeOrder(order) {
+  if (DRY_RUN) {
+    console.log(`[dry-run] would place ${JSON.stringify(order)}`);
+    return { dry_run: true };
+  }
+  const placed = await api("/v1/orders", { method: "POST", body: JSON.stringify(order) });
+  console.log(`placed ${order.client_order_id} ${order.side} ${order.qty} ${order.symbol}`);
+  return placed;
+}
+
+async function rebalance() {
+  const equity = await accountEquity();
+  const held = await currentHoldings();
+  const momentum = new Map();
+  const lastPrice = new Map();
+  for (const symbol of UNIVERSE) {
+    const closes = await dailyCloses(symbol);
+    const latest = closes[closes.length - 1];
+    const earlier = closes[closes.length - 1 - MOMENTUM_SESSIONS];
+    momentum.set(symbol, latest / earlier - 1);
+    lastPrice.set(symbol, latest);
+  }
+  const weights = targetWeights(momentum);
+  const invested = UNIVERSE.reduce((sum, s) => sum + weights.get(s), 0);
+  console.log(
+    `equity $${equity.toFixed(2)} | invested ${(invested * 100).toFixed(2)}% ` +
+      `(cap ${(EXPOSURE_CAP * 100).toFixed(0)}%), cash ${((1 - invested) * 100).toFixed(2)}% | ` +
+      UNIVERSE.map(
+        (s) => `${s} mom ${(momentum.get(s) * 100).toFixed(2)}% -> ${(weights.get(s) * 100).toFixed(2)}%`,
+      ).join(" | "),
+  );
+
+  let seq = readSeq();
+  let planned = 0;
+  for (const symbol of UNIVERSE) {
+    const targetUsd = weights.get(symbol) * equity;
+    const current = held.get(symbol) || { qty: 0, value: 0 };
+    const deltaUsd = targetUsd - current.value;
+    if (Math.abs(deltaUsd) < MIN_ORDER_USD) continue;
+    const side = deltaUsd > 0 ? "buy" : "sell";
+    for (let tranche = 0; tranche < TRANCHES; tranche++) {
+      let qty = Math.abs(deltaUsd) / TRANCHES / lastPrice.get(symbol);
+      if (side === "sell") qty = Math.min(qty, current.qty / TRANCHES);
+      qty = Math.floor(qty * 10000) / 10000;
+      if (qty <= 0) continue;
+      seq += 1;
+      planned += 1;
+      await placeOrder({
+        symbol,
+        side,
+        type: "market",
+        qty: String(qty),
+        time_in_force: "day",
+        asset_class: "stock",
+        client_order_id: `mf1.${commit8}.${seq}`,
+      });
+      if (!DRY_RUN) saveSeq(seq); // persist after each accepted order
     }
   }
+  console.log(`${DRY_RUN ? "planned" : "placed"} ${planned} tranche orders (seq now ${seq})`);
 }
 
-async function main() {
-  const commit8 = requiredEnv('RACE_COMMIT8').toLowerCase();
-  if (!/^[0-9a-f]{8}$/.test(commit8)) throw new Error('RACE_COMMIT8 must be 8 hex chars');
-  const state = {
-    baseUrl: process.env.PREDICTED_API_URL?.trim() || 'https://api.predicted.gg',
-    apiKey: loadApiKey(),
-    commit8,
-    symbols: (process.env.TRADE_SYMBOLS ?? 'SPY,QQQ,AAPL,NVDA,MSFT').split(',').map((s) => s.trim()).filter(Boolean),
-    maxExposure: Math.min(0.25, Math.max(0.01, Number(process.env.MAX_EXPOSURE_FRAC ?? '0.08'))),
-    maxSymbol: Math.min(0.15, Math.max(0.005, Number(process.env.MAX_SYMBOL_FRAC ?? '0.03'))),
-    tranches: Math.max(1, Math.min(10, Number(process.env.TRANCHES ?? '3'))),
-    dryRun: process.env.DRY_RUN === '1',
-    seqFile: resolve(process.env.SEQ_STATE_FILE ?? `${process.env.HOME}/.predicted/stocks-week-seq.json`),
-    seq: 0,
-  };
-  state.seq = loadSeq(state.seqFile);
-  const pollSec = Math.max(60, Number(process.env.POLL_INTERVAL_SEC ?? '1800'));
-  console.log(`Steady Momentum Week starting: symbols=${state.symbols.join(',')} exposure<=${state.maxExposure} commit8=${commit8} seq=${state.seq}`);
-  while (true) {
-    try { await step(state); } catch (err) { console.error(`${new Date().toISOString()} cycle error: ${err.message}`); }
-    if (process.env.ONCE === '1') break;
-    await new Promise((r) => setTimeout(r, pollSec * 1000));
-  }
-}
-
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  main().catch((err) => { console.error(err.message); process.exit(1); });
+await rebalance();
+if (!RUN_ONCE) {
+  console.log(`looping every ${LOOP_MINUTES} minutes; Ctrl-C to stop`);
+  setInterval(() => {
+    rebalance().catch((err) => console.error("rebalance failed:", err.message));
+  }, LOOP_MINUTES * 60_000);
 }
