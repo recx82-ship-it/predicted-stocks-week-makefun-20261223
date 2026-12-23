@@ -1,8 +1,8 @@
 # Steady Momentum Week
 
-[![make.fun bounty](https://img.shields.io/badge/make.fun-predicted--stocks--week--01-blue)](https://make.fun/bounty/predicted-stocks-week-01)
-[![predicted.gg](https://img.shields.io/badge/predicted.gg-paper%20trading-green)](https://predicted.gg/)
-[![license](https://img.shields.io/badge/license-MIT-lightgrey)](LICENSE)
+[![make.fun · predicted-stocks-week-01](https://make.fun/badge/predicted-stocks-week-01.svg)](https://make.fun/bounty/predicted-stocks-week-01?utm_source=github&utm_medium=readme&utm_campaign=predicted-stocks-week-01)
+[![rank](https://make.fun/badge/predicted-stocks-week-01/recx82-ship-it/predicted-stocks-week-makefun-20261223/rank.svg)](https://make.fun/bounty/predicted-stocks-week-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=predicted-stocks-week-01)
+[![reward](https://make.fun/badge/predicted-stocks-week-01/recx82-ship-it/predicted-stocks-week-makefun-20261223/reward.svg)](https://make.fun/bounty/predicted-stocks-week-01?utm_source=github&utm_medium=readme&utm_campaign=predicted-stocks-week-01)
 
 A live US equities paper-trading bot for the make.fun bounty
 [predicted-stocks-week-01](https://make.fun/bounty/predicted-stocks-week-01),
